@@ -152,8 +152,8 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-Tests use simulated devices and a loopback TCP socket. For hardware tests, see
-[scripts/README.md](scripts/README.md).
+Tests use simulated devices, a loopback TCP socket and, on Linux,
+pseudo-terminals. For hardware tests, see [scripts/README.md](scripts/README.md).
 
 ## Publishing
 

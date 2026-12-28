@@ -14,13 +14,6 @@ mod relay;
 #[cfg(feature = "serial")]
 pub use relay::RelayMockInverter;
 
-const MODES: &[Mode] = &[
-    Mode::Passive,
-    Mode::Hold,
-    Mode::ForceCharge,
-    Mode::ForceDischarge,
-];
-
 /// A simulated battery and inverter.
 ///
 /// Real elapsed time and [`MockInverter::advance`] use the same simulation clock.
@@ -151,11 +144,10 @@ impl MockInverter {
         }
     }
 
-    /// Run `elapsed` of simulated time, honouring the one-shot timeout: if
+    /// Run `remaining` simulated time, honouring the one-shot timeout: if
     /// the TTL runs out mid-step, integration splits at that boundary and
     /// the rest of the step runs passive.
-    fn step(&mut self, elapsed: Duration) {
-        let mut remaining = elapsed;
+    fn step(&mut self, mut remaining: Duration) {
         if let Some(ttl) = self.command.ttl() {
             let until_expiry = ttl.saturating_sub(self.since_command);
             if remaining >= until_expiry {
@@ -181,8 +173,8 @@ impl Inverter for MockInverter {
     fn capabilities(&self) -> Capabilities {
         // The mock accepts any Duration; Applied reports the exact timeout
         // armed for an individual command.
-        let mut caps =
-            Capabilities::writable("mock", MODES, Expiry::InverterTimeout(Duration::MAX));
+        let expiry = Expiry::InverterTimeout(Duration::MAX);
+        let mut caps = Capabilities::writable("mock", Mode::ALL, expiry);
         caps.reports_solar = true;
         caps.reports_mode = true;
         caps

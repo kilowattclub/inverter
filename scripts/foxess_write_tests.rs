@@ -84,6 +84,10 @@ fn fake(soc: f64) -> Fake {
     }
 }
 
+fn test(inv: &mut Fake, command: Command) -> Result<()> {
+    run(inv, command, 15.0, 95.0, &AtomicBool::new(false))
+}
+
 #[test]
 fn soc_limits_prevent_writes() {
     for (soc, command) in [
@@ -92,7 +96,7 @@ fn soc_limits_prevent_writes() {
         (f64::NAN, Command::charge(1.0, Duration::from_secs(60))),
     ] {
         let mut inv = fake(soc);
-        assert!(run(&mut inv, command, 15.0, 95.0, &AtomicBool::new(false)).is_err());
+        assert!(test(&mut inv, command).is_err());
         assert!(inv.commands.is_empty());
     }
 }
@@ -103,7 +107,7 @@ fn lost_telemetry_or_write_reply_triggers_passive_cleanup() {
         let mut inv = fake(50.0);
         inv.fail_apply = fail_apply;
         let command = Command::charge(5.0, Duration::from_secs(60));
-        assert!(run(&mut inv, command, 15.0, 95.0, &AtomicBool::new(false)).is_err());
+        assert!(test(&mut inv, command).is_err());
         assert_eq!(inv.commands, vec![command, Command::passive()]);
     }
 }
@@ -111,14 +115,7 @@ fn lost_telemetry_or_write_reply_triggers_passive_cleanup() {
 #[test]
 fn passive_does_not_require_working_telemetry() {
     let mut inv = fake(f64::NAN);
-    run(
-        &mut inv,
-        Command::passive(),
-        15.0,
-        95.0,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
+    test(&mut inv, Command::passive()).unwrap();
     assert_eq!(inv.reads, 0);
     assert_eq!(inv.commands, vec![Command::passive()]);
 }
@@ -128,7 +125,7 @@ fn successful_test_sends_one_override_then_returns_to_passive() {
     let mut inv = fake(50.0);
     inv.fail_reads = false;
     let command = Command::charge(5.0, Duration::from_secs(1));
-    run(&mut inv, command, 15.0, 95.0, &AtomicBool::new(false)).unwrap();
+    test(&mut inv, command).unwrap();
     assert_eq!(inv.commands, vec![command, Command::passive()]);
     assert!(inv.reads >= 3);
 }

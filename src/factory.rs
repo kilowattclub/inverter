@@ -46,10 +46,39 @@ pub struct OpenOptions<'a> {
 
 /// Open the selected inverter without substituting a mock after failure.
 pub fn open(options: OpenOptions<'_>) -> Result<Box<dyn Inverter>, Error> {
+    // A driver compiled out falls through to the arm that names its features.
+    #[allow(unreachable_patterns)]
     match options.kind {
-        "mock" => open_mock(options.mock),
-        "mock-relay" => open_mock_relay(options),
-        "foxess" => open_foxess(options),
+        #[cfg(feature = "mock")]
+        "mock" => Ok(Box::new(mock(options.mock))),
+        #[cfg(all(feature = "mock", feature = "serial"))]
+        "mock-relay" => Ok(Box::new(mock(options.mock).with_waveshare_relay(
+            options.serial_port,
+            options.baud_rate,
+            options.unit_id,
+        )?)),
+        #[cfg(all(feature = "foxess", feature = "serial"))]
+        "foxess" => {
+            let unit_id = match options.unit_id {
+                0 => 247,
+                unit_id => unit_id,
+            };
+            Ok(Box::new(crate::foxess::FoxEss::open_serial(
+                options.serial_port,
+                options.baud_rate,
+                unit_id,
+                &crate::foxess::registers::H1_G2,
+            )?))
+        }
+        "mock" => Err(Error::Unsupported(
+            "the mock driver requires the mock feature".into(),
+        )),
+        "mock-relay" => Err(Error::Unsupported(
+            "the mock-relay driver requires the mock and serial features".into(),
+        )),
+        "foxess" => Err(Error::Unsupported(
+            "the FoxESS serial driver requires the foxess and serial features".into(),
+        )),
         other => Err(Error::Unsupported(format!(
             "unknown inverter type {other:?}; expected mock, mock-relay or foxess"
         ))),
@@ -64,55 +93,6 @@ fn mock(options: MockOptions) -> crate::mock::MockInverter {
         .with_soc_pct(options.soc_pct)
         .with_load_kw(options.load_kw)
         .with_solar_kw(options.solar_kw)
-}
-
-#[cfg(feature = "mock")]
-fn open_mock(options: MockOptions) -> Result<Box<dyn Inverter>, Error> {
-    Ok(Box::new(mock(options)))
-}
-
-#[cfg(not(feature = "mock"))]
-fn open_mock(_options: MockOptions) -> Result<Box<dyn Inverter>, Error> {
-    Err(Error::Unsupported(
-        "the mock driver requires the mock feature".into(),
-    ))
-}
-
-#[cfg(all(feature = "mock", feature = "serial"))]
-fn open_mock_relay(options: OpenOptions<'_>) -> Result<Box<dyn Inverter>, Error> {
-    mock(options.mock)
-        .with_waveshare_relay(options.serial_port, options.baud_rate, options.unit_id)
-        .map(|inverter| Box::new(inverter) as Box<dyn Inverter>)
-}
-
-#[cfg(not(all(feature = "mock", feature = "serial")))]
-fn open_mock_relay(_options: OpenOptions<'_>) -> Result<Box<dyn Inverter>, Error> {
-    Err(Error::Unsupported(
-        "the mock-relay driver requires the mock and serial features".into(),
-    ))
-}
-
-#[cfg(all(feature = "foxess", feature = "serial"))]
-fn open_foxess(options: OpenOptions<'_>) -> Result<Box<dyn Inverter>, Error> {
-    let unit_id = if options.unit_id == 0 {
-        247
-    } else {
-        options.unit_id
-    };
-    crate::foxess::FoxEss::open_serial(
-        options.serial_port,
-        options.baud_rate,
-        unit_id,
-        &crate::foxess::registers::H1_G2,
-    )
-    .map(|inverter| Box::new(inverter) as Box<dyn Inverter>)
-}
-
-#[cfg(not(all(feature = "foxess", feature = "serial")))]
-fn open_foxess(_options: OpenOptions<'_>) -> Result<Box<dyn Inverter>, Error> {
-    Err(Error::Unsupported(
-        "the FoxESS serial driver requires the foxess and serial features".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -152,10 +132,26 @@ mod tests {
         assert_eq!(telemetry.solar_kw, 0.2);
     }
 
-    #[cfg(not(feature = "mock"))]
+    #[cfg(not(all(feature = "mock", feature = "foxess", feature = "serial")))]
     #[test]
-    fn mock_reports_its_missing_feature() {
-        let error = open(options("mock")).err().unwrap();
-        assert!(error.to_string().contains("requires the mock feature"));
+    fn a_driver_compiled_out_names_its_missing_features() {
+        for (kind, compiled, features) in [
+            ("mock", cfg!(feature = "mock"), "mock feature"),
+            (
+                "mock-relay",
+                cfg!(all(feature = "mock", feature = "serial")),
+                "mock and serial features",
+            ),
+            (
+                "foxess",
+                cfg!(all(feature = "foxess", feature = "serial")),
+                "foxess and serial features",
+            ),
+        ] {
+            if !compiled {
+                let error = open(options(kind)).err().unwrap();
+                assert!(error.to_string().ends_with(features), "{error}");
+            }
+        }
     }
 }

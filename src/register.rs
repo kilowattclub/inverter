@@ -33,22 +33,19 @@ pub struct RegisterDef {
 impl RegisterDef {
     /// A single-word unsigned input register.
     pub const fn input(name: &'static str, address: u16) -> Self {
-        Self {
-            name,
-            address,
-            kind: RegKind::Input,
-            words: 1,
-            scale: 1.0,
-            signed: false,
-        }
+        Self::new(RegKind::Input, name, address)
     }
 
     /// A single-word unsigned holding register.
     pub const fn holding(name: &'static str, address: u16) -> Self {
+        Self::new(RegKind::Holding, name, address)
+    }
+
+    const fn new(kind: RegKind, name: &'static str, address: u16) -> Self {
         Self {
             name,
             address,
-            kind: RegKind::Holding,
+            kind,
             words: 1,
             scale: 1.0,
             signed: false,
@@ -122,26 +119,20 @@ pub fn encode(reg: &RegisterDef, value: f64) -> Result<u16, Error> {
             reg.name
         )));
     }
-    if reg.signed {
-        if !(i16::MIN as f64..=i16::MAX as f64).contains(&raw) {
-            return Err(Error::Range(format!(
-                "value {value} out of range for signed register {} (raw {raw}, valid {}..={})",
-                reg.name,
-                i16::MIN,
-                i16::MAX
-            )));
-        }
-        Ok((raw as i16) as u16)
+    let (min, max) = if reg.signed {
+        (i32::from(i16::MIN), i32::from(i16::MAX))
     } else {
-        if !(0.0..=u16::MAX as f64).contains(&raw) {
-            return Err(Error::Range(format!(
-                "value {value} out of range for register {} (raw {raw}, valid 0..={})",
-                reg.name,
-                u16::MAX
-            )));
-        }
-        Ok(raw as u16)
+        (0, i32::from(u16::MAX))
+    };
+    if !(f64::from(min)..=f64::from(max)).contains(&raw) {
+        let signed = if reg.signed { "signed " } else { "" };
+        return Err(Error::Range(format!(
+            "value {value} out of range for {signed}register {} (raw {raw}, valid {min}..={max})",
+            reg.name
+        )));
     }
+    // Truncating a negative value leaves its two's-complement word.
+    Ok(raw as i32 as u16)
 }
 
 #[cfg(test)]

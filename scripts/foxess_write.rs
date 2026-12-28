@@ -1,5 +1,6 @@
 //! One bounded FoxESS H1 G2 commissioning command over RS485.
-use inverter::foxess::{registers, FoxEss};
+use inverter::foxess::registers::{remote_control, H1_G2};
+use inverter::foxess::FoxEss;
 use inverter::modbus::{read_words, SerialBus};
 use inverter::{Command, Expiry, Inverter, Mode, Telemetry};
 use std::error::Error;
@@ -35,10 +36,7 @@ fn parse(args: &[String]) -> Result<(String, Command)> {
 }
 
 fn check_reading(t: &Telemetry, command: Command, min_soc: f64, max_soc: f64) -> Result<()> {
-    if !t.soc_pct.is_finite()
-        || !(0.0..=100.0).contains(&t.soc_pct)
-        || t.age() > Duration::from_secs(5)
-    {
+    if !(0.0..=100.0).contains(&t.soc_pct) || t.age() > Duration::from_secs(5) {
         return Err("invalid or stale battery charge reading".into());
     }
     if command.mode == Mode::ForceCharge && t.soc_pct >= max_soc {
@@ -69,6 +67,20 @@ fn report(label: &str, t: Telemetry) {
     );
 }
 
+/// The charge range to test within: 15–95%, narrowed by the inverter's limits.
+fn charge_range(bus: &mut SerialBus) -> Result<(f64, f64)> {
+    let min_soc = f64::from(read_words(bus, &remote_control::MIN_SOC)?[0]);
+    let max_soc = f64::from(read_words(bus, &remote_control::MAX_SOC)?[0]);
+    if min_soc >= max_soc || max_soc > 100.0 {
+        return Err("invalid inverter charge limits; no write attempted".into());
+    }
+    let (min_soc, max_soc) = (min_soc.max(15.0), max_soc.min(95.0));
+    if min_soc >= max_soc {
+        return Err("inverter limits leave no commissioning charge range".into());
+    }
+    Ok((min_soc, max_soc))
+}
+
 fn run(
     inv: &mut dyn Inverter,
     command: Command,
@@ -87,24 +99,8 @@ fn run(
     if stop.load(Ordering::Relaxed) {
         return Err("interrupted before command".into());
     }
-    let ttl = command.ttl().ok_or("override requires a timeout")?;
     // All exits after attempting an override try to cancel it, including write errors.
-    let result = (|| -> Result<()> {
-        let started = Instant::now();
-        let applied = inv.apply(command)?;
-        match applied.expiry {
-            Expiry::InverterTimeout(duration) if !duration.is_zero() && duration <= ttl => {}
-            _ => return Err("driver did not report a bounded hardware timeout".into()),
-        }
-        println!("Command acknowledged: {command}; hardware timeout {ttl:?}. This is inverter AC power; battery losses, household load and separate solar generation change battery/grid readings.");
-        while started.elapsed() < ttl && !stop.load(Ordering::Relaxed) {
-            let t = inv.read_telemetry()?;
-            report("during", t);
-            check_reading(&t, command, min_soc, max_soc)?;
-            std::thread::sleep(Duration::from_secs(2).min(ttl.saturating_sub(started.elapsed())));
-        }
-        Ok(())
-    })();
+    let result = run_override(inv, command, min_soc, max_soc, stop);
     let cleanup = inv.apply(Command::passive());
     match (result, cleanup) {
         (Ok(()), Ok(_)) => {
@@ -118,6 +114,31 @@ fn run(
         )
         .into()),
     }
+}
+
+/// Send the override, then report readings until it expires or `stop` is set.
+fn run_override(
+    inv: &mut dyn Inverter,
+    command: Command,
+    min_soc: f64,
+    max_soc: f64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let ttl = command.ttl().ok_or("override requires a timeout")?;
+    let started = Instant::now();
+    let applied = inv.apply(command)?;
+    match applied.expiry {
+        Expiry::InverterTimeout(duration) if !duration.is_zero() && duration <= ttl => {}
+        _ => return Err("driver did not report a bounded hardware timeout".into()),
+    }
+    println!("Command acknowledged: {command}; hardware timeout {ttl:?}. This is inverter AC power; battery losses, household load and separate solar generation change battery/grid readings.");
+    while started.elapsed() < ttl && !stop.load(Ordering::Relaxed) {
+        let t = inv.read_telemetry()?;
+        report("during", t);
+        check_reading(&t, command, min_soc, max_soc)?;
+        std::thread::sleep(Duration::from_secs(2).min(ttl.saturating_sub(started.elapsed())));
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -134,21 +155,10 @@ fn main() -> Result<()> {
     let (min_soc, max_soc) = if command.mode == Mode::Passive {
         (15.0, 95.0)
     } else {
-        let min_soc = read_words(&mut bus, &registers::remote_control::MIN_SOC)?[0] as f64;
-        let max_soc = read_words(&mut bus, &registers::remote_control::MAX_SOC)?[0] as f64;
-        if !(0.0..=100.0).contains(&min_soc)
-            || !(0.0..=100.0).contains(&max_soc)
-            || min_soc >= max_soc
-        {
-            return Err("invalid inverter charge limits; no write attempted".into());
-        }
-        (min_soc.max(15.0), max_soc.min(95.0))
+        charge_range(&mut bus)?
     };
-    if min_soc >= max_soc {
-        return Err("inverter limits leave no commissioning charge range".into());
-    }
     println!("H1 G2 on {port}, 9600 baud, unit 247. Test charge range: {min_soc}%..{max_soc}%. Battery + means charging; grid + means importing.");
-    let mut inv = FoxEss::new(bus, &registers::H1_G2);
+    let mut inv = FoxEss::new(bus, &H1_G2);
     let result = run(&mut inv, command, min_soc, max_soc, &stop);
     inv.close();
     result

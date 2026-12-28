@@ -49,6 +49,7 @@
 // Feature banners on docs.rs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+use std::fmt;
 use std::time::{Duration, Instant, SystemTime};
 
 mod factory;
@@ -106,6 +107,14 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Every mode; both drivers support them all.
+    pub(crate) const ALL: &'static [Mode] = &[
+        Mode::Passive,
+        Mode::Hold,
+        Mode::ForceCharge,
+        Mode::ForceDischarge,
+    ];
+
     /// Stable lowercase identifier, for logs and configuration.
     ///
     /// [`Display`](std::fmt::Display) prints the same identifier; parse it
@@ -121,8 +130,8 @@ impl Mode {
     }
 }
 
-impl std::fmt::Display for Mode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
@@ -139,13 +148,11 @@ impl std::str::FromStr for Mode {
 
     /// Parse the identifier produced by [`Mode::as_str`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "passive" => Ok(Mode::Passive),
-            "hold" => Ok(Mode::Hold),
-            "force_charge" => Ok(Mode::ForceCharge),
-            "force_discharge" => Ok(Mode::ForceDischarge),
-            _ => Err(ParseModeError(s.to_string())),
-        }
+        Mode::ALL
+            .iter()
+            .copied()
+            .find(|mode| mode.as_str() == s)
+            .ok_or_else(|| ParseModeError(s.into()))
     }
 }
 
@@ -237,10 +244,10 @@ impl Command {
     }
 }
 
-impl std::fmt::Display for Command {
+impl fmt::Display for Command {
     /// Log-friendly form: `passive`, `force_charge@2kW`,
     /// `force_discharge@3kW(grid-export)`.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.mode, self.target) {
             (Mode::Passive, _) => f.write_str("passive"),
             (Mode::Hold, _) => f.write_str("hold"),
@@ -521,14 +528,15 @@ mod tests {
 
     #[test]
     fn mode_round_trips_through_its_identifier() {
-        for mode in [
-            Mode::Passive,
-            Mode::Hold,
-            Mode::ForceCharge,
-            Mode::ForceDischarge,
+        for (mode, identifier) in [
+            (Mode::Passive, "passive"),
+            (Mode::Hold, "hold"),
+            (Mode::ForceCharge, "force_charge"),
+            (Mode::ForceDischarge, "force_discharge"),
         ] {
-            assert_eq!(mode.as_str().parse(), Ok(mode));
-            assert_eq!(mode.to_string(), mode.as_str(), "Display matches as_str");
+            assert_eq!(mode.as_str(), identifier);
+            assert_eq!(mode.to_string(), identifier, "Display matches as_str");
+            assert_eq!(identifier.parse(), Ok(mode));
         }
         let err = "nonsense".parse::<Mode>().unwrap_err();
         assert!(err.to_string().contains("nonsense"), "{err}");
@@ -551,7 +559,6 @@ mod tests {
             DischargeTarget::HouseOnly
         );
         assert_eq!(Command::export(3, ttl).target, DischargeTarget::GridExport);
-        assert!(Command::export(3, ttl).to_string().contains("grid-export"));
     }
 
     #[test]
@@ -626,14 +633,9 @@ mod tests {
     #[test]
     fn capabilities_refuse_every_mode_when_the_driver_cannot_write() {
         let caps = Capabilities {
-            model: "test",
-            can_write: false,
             // Listed modes must not leak through while writes are off.
             modes: &[Mode::Passive, Mode::ForceCharge],
-            expiry: Expiry::UntilChanged,
-            reports_solar: false,
-            reports_mode: false,
-            write_blocked_reason: Some("unverified map"),
+            ..Capabilities::read_only("test", "unverified map")
         };
         assert!(!caps.supports(Mode::Passive));
         assert!(!caps.supports(Mode::ForceCharge));

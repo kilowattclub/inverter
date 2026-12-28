@@ -3,7 +3,10 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
+use serialport::{ClearBuffer, SerialPort};
+
 use super::MockInverter;
+use crate::modbus::{serial::open_port, stream::crc16};
 use crate::{Applied, Capabilities, Command, DischargeTarget, Error, Inverter, Mode, Telemetry};
 
 const PASSIVE_MASK: u8 = 1 << 0;
@@ -14,42 +17,18 @@ const ALL_CHANNELS_MASK: u8 = 0x0f;
 const SERIAL_TIMEOUT: Duration = Duration::from_millis(750);
 
 trait RelayTransport: Send {
-    fn exchange(&mut self, request: &[u8], response_len: usize) -> Result<Vec<u8>, Error>;
+    /// Send `request`, then fill `response`.
+    fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<(), Error>;
 }
 
-struct SerialRelayTransport {
-    port: Box<dyn serialport::SerialPort>,
-}
-
-impl SerialRelayTransport {
-    fn open(port: &str, baud_rate: u32) -> Result<Self, Error> {
-        let port = serialport::new(port, baud_rate)
-            .data_bits(serialport::DataBits::Eight)
-            .parity(serialport::Parity::None)
-            .stop_bits(serialport::StopBits::One)
-            .timeout(SERIAL_TIMEOUT)
-            .open()
-            .map_err(|error| {
-                Error::Comm(format!(
-                    "could not open mock relay serial port {port}: {error}"
-                ))
-            })?;
-        Ok(Self { port })
-    }
-}
-
-impl RelayTransport for SerialRelayTransport {
-    fn exchange(&mut self, request: &[u8], response_len: usize) -> Result<Vec<u8>, Error> {
-        let _ = self.port.clear(serialport::ClearBuffer::Input);
-        self.port
-            .write_all(request)
-            .and_then(|()| self.port.flush())
+impl RelayTransport for Box<dyn SerialPort> {
+    fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<(), Error> {
+        let _ = self.clear(ClearBuffer::Input);
+        self.write_all(request)
+            .and_then(|()| self.flush())
             .map_err(|error| Error::Comm(format!("mock relay write failed: {error}")))?;
-        let mut response = vec![0; response_len];
-        self.port
-            .read_exact(&mut response)
-            .map_err(|error| Error::Comm(format!("mock relay response failed: {error}")))?;
-        Ok(response)
+        self.read_exact(response)
+            .map_err(|error| Error::Comm(format!("mock relay response failed: {error}")))
     }
 }
 
@@ -65,28 +44,25 @@ impl WaveshareRelay {
                 "mock relay slave must be in the range 1..=255".into(),
             ));
         }
+        let transport = open_port(port, baud_rate, SERIAL_TIMEOUT).map_err(|error| {
+            Error::Comm(format!(
+                "could not open mock relay serial port {port}: {error}"
+            ))
+        })?;
         Ok(Self {
-            transport: Box::new(SerialRelayTransport::open(port, baud_rate)?),
+            transport: Box::new(transport),
             slave,
         })
     }
 
-    #[cfg(test)]
-    fn with_transport(transport: Box<dyn RelayTransport>, slave: u8) -> Self {
-        Self { transport, slave }
-    }
-
     fn set_mask(&mut self, mask: u8) -> Result<(), Error> {
-        if mask & !ALL_CHANNELS_MASK != 0 {
-            return Err(Error::Range(format!(
-                "mock relay mask must fit four channels, got 0x{mask:02x}"
-            )));
-        }
         let request = with_crc(vec![self.slave, 0x0f, 0x00, 0x00, 0x00, 0x04, 0x01, mask]);
-        let response = self.transport.exchange(&request, 8)?;
-        check_response(&response, self.slave, 0x0f, 8)?;
-        let expected = with_crc(vec![self.slave, 0x0f, 0x00, 0x00, 0x00, 0x04]);
-        if response != expected {
+        let mut response = [0; 8];
+        self.transport.exchange(&request, &mut response)?;
+        check_response(&response, self.slave, 0x0f)?;
+        // The acknowledgement repeats the request's slave, function, first
+        // coil and coil count.
+        if response[..6] != request[..6] {
             return Err(Error::Readback(
                 "mock relay did not acknowledge coils 0..3".into(),
             ));
@@ -102,15 +78,15 @@ impl WaveshareRelay {
 
     fn read_mask(&mut self) -> Result<u8, Error> {
         let request = with_crc(vec![self.slave, 0x01, 0x00, 0x00, 0x00, 0x04]);
-        let response = self.transport.exchange(&request, 6)?;
-        check_response(&response, self.slave, 0x01, 6)?;
+        let mut response = [0; 6];
+        self.transport.exchange(&request, &mut response)?;
+        check_response(&response, self.slave, 0x01)?;
         if response[2] != 1 || response[3] & !ALL_CHANNELS_MASK != 0 {
             return Err(Error::Readback(format!(
-                "invalid mock relay coil response: {:02x?}",
-                response
+                "invalid mock relay coil response: {response:02x?}"
             )));
         }
-        Ok(response[3] & ALL_CHANNELS_MASK)
+        Ok(response[3])
     }
 
     fn show(&mut self, command: Command) -> Result<(), Error> {
@@ -124,7 +100,7 @@ impl WaveshareRelay {
 /// Channel 1 is passive, channel 2 force charge, channel 3 house-only
 /// discharge, and channel 4 grid export. All channels off means hold. The
 /// relay is an indicator only: all battery telemetry and command-expiry
-/// behavior still come from the mock.
+/// behaviour still come from the mock.
 pub struct RelayMockInverter {
     mock: MockInverter,
     relay: WaveshareRelay,
@@ -149,14 +125,6 @@ impl MockInverter {
 }
 
 impl RelayMockInverter {
-    #[cfg(test)]
-    fn with_transport(mock: MockInverter, transport: Box<dyn RelayTransport>, slave: u8) -> Self {
-        Self {
-            mock,
-            relay: WaveshareRelay::with_transport(transport, slave),
-        }
-    }
-
     fn refresh_indicator(&mut self) -> Result<(), Error> {
         self.relay.show(self.mock.active_command())
     }
@@ -217,36 +185,15 @@ fn mask_for(command: Command) -> u8 {
     }
 }
 
-fn crc16_modbus(bytes: &[u8]) -> u16 {
-    let mut crc = 0xffffu16;
-    for byte in bytes {
-        crc ^= u16::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xa001
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
 fn with_crc(mut frame: Vec<u8>) -> Vec<u8> {
-    frame.extend_from_slice(&crc16_modbus(&frame).to_le_bytes());
+    frame.extend(crc16(&frame).to_le_bytes());
     frame
 }
 
-fn check_response(frame: &[u8], slave: u8, function: u8, expected_len: usize) -> Result<(), Error> {
-    if frame.len() != expected_len {
-        return Err(Error::Comm(format!(
-            "mock relay response has {} bytes, expected {expected_len}",
-            frame.len()
-        )));
-    }
-    let data_len = frame.len() - 2;
-    let received_crc = u16::from_le_bytes([frame[data_len], frame[data_len + 1]]);
-    let expected_crc = crc16_modbus(&frame[..data_len]);
+fn check_response(frame: &[u8], slave: u8, function: u8) -> Result<(), Error> {
+    let (body, crc) = frame.split_at(frame.len() - 2);
+    let received_crc = u16::from_le_bytes([crc[0], crc[1]]);
+    let expected_crc = crc16(body);
     if received_crc != expected_crc {
         return Err(Error::Comm(format!(
             "mock relay response has CRC 0x{received_crc:04x}, expected 0x{expected_crc:04x}"
@@ -284,20 +231,20 @@ mod tests {
     }
 
     impl RelayTransport for RecordingTransport {
-        fn exchange(&mut self, request: &[u8], response_len: usize) -> Result<Vec<u8>, Error> {
-            check_response(request, 1, request[1], request.len())?;
-            match request[1] {
+        fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<(), Error> {
+            check_response(request, 1, request[1])?;
+            let mut mask = self.mask.lock().unwrap();
+            let reply = match request[1] {
                 0x0f => {
-                    *self.mask.lock().unwrap() = request[7];
-                    assert_eq!(response_len, 8);
-                    Ok(with_crc(vec![1, 0x0f, 0, 0, 0, 4]))
+                    *mask = request[7];
+                    with_crc(vec![1, 0x0f, 0, 0, 0, 4])
                 }
-                0x01 => {
-                    assert_eq!(response_len, 6);
-                    Ok(with_crc(vec![1, 0x01, 1, *self.mask.lock().unwrap()]))
-                }
+                0x01 => with_crc(vec![1, 0x01, 1, *mask]),
                 function => panic!("unexpected function 0x{function:02x}"),
-            }
+            };
+            // Panics unless the driver expects exactly this many bytes.
+            response.copy_from_slice(&reply);
+            Ok(())
         }
     }
 
@@ -306,8 +253,12 @@ mod tests {
         let transport = RecordingTransport {
             mask: Arc::clone(&mask),
         };
-        let mock = RelayMockInverter::with_transport(MockInverter::new(), Box::new(transport), 1);
-        (mock, mask)
+        let relay = WaveshareRelay {
+            transport: Box::new(transport),
+            slave: 1,
+        };
+        let mock = MockInverter::new();
+        (RelayMockInverter { mock, relay }, mask)
     }
 
     #[test]

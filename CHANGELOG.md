@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Simplify the code and tests. Behaviour and the public API are unchanged.
+
 ## [0.4.3] - 2026-09-26
 
 ### Fixed

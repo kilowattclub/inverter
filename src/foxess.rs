@@ -7,21 +7,16 @@
 //! Overrides use the inverter watchdog and return to self-use on expiry.
 //! Check register and timeout behaviour on the installed model and firmware.
 
+use std::time::{Duration, Instant, SystemTime};
+
+use self::registers::remote_control as remote;
 use crate::modbus::{read_words, with_retries, ModbusBus};
 use crate::register::{decode, encode, RegisterDef};
 use crate::{
     Applied, Capabilities, Command, DischargeTarget, Error, Expiry, Inverter, Mode, Telemetry,
 };
-use std::time::{Duration, Instant, SystemTime};
 
 const LOG_TARGET: &str = "inverter.foxess";
-
-const MODES: &[Mode] = &[
-    Mode::Passive,
-    Mode::Hold,
-    Mode::ForceCharge,
-    Mode::ForceDischarge,
-];
 const MAX_TIMEOUT: Duration = Duration::from_secs(u16::MAX as u64);
 // Match the serial pacing in foxess_modbus. Verified on H1 G2 with
 // Master 1.53 / Manager 1.39; no multi-second settling delay was required.
@@ -99,7 +94,7 @@ pub mod registers {
     ///   These registers reject multi-register writes; use function 6.
     /// * While enabled, [`remote_control::ACTIVE_POWER`] sets inverter power:
     ///   positive exports/discharges, negative imports/charges (opposite sign
-    ///   to [`crate::Telemetry::battery_kw`] — a write path must negate).
+    ///   to [`crate::Telemetry::battery_kw`], so this driver negates it).
     /// * [`remote_control::TIMEOUT_SET`] sets the watchdog period in seconds;
     ///   writing [`remote_control::ACTIVE_POWER`] loads/reloads its countdown.
     ///   If the controller stops writing, the inverter reverts *by itself* to
@@ -171,11 +166,12 @@ impl<B: ModbusBus> FoxEss<B> {
         result
     }
 
-    fn command_values(command: Command) -> Result<(u16, u16, f64), Error> {
+    /// The raw timeout and active-power words for a non-passive `command`.
+    fn command_values(command: Command) -> Result<(u16, u16), Error> {
         let ttl = command
             .ttl()
             .ok_or_else(|| Error::Range(format!("{} requires a non-zero TTL", command.mode)))?;
-        if ttl < Duration::from_secs(1) || ttl > MAX_TIMEOUT {
+        if !(Duration::from_secs(1)..=MAX_TIMEOUT).contains(&ttl) {
             return Err(Error::Range(format!(
                 "FoxESS command TTL must be 1..={} seconds, got {ttl:?}",
                 u16::MAX
@@ -204,21 +200,16 @@ impl<B: ModbusBus> FoxEss<B> {
             )));
         }
 
-        let raw_power = encode(&registers::remote_control::ACTIVE_POWER, remote_power_kw)?;
-        let applied_power_kw = decode(&registers::remote_control::ACTIVE_POWER, &[raw_power]).abs();
-        Ok((ttl.as_secs() as u16, raw_power, applied_power_kw))
+        let raw_power = encode(&remote::ACTIVE_POWER, remote_power_kw)?;
+        Ok((ttl.as_secs() as u16, raw_power))
     }
 
     fn return_to_passive(&mut self) -> Result<(), Error> {
-        use registers::remote_control as remote;
-
         self.write(&remote::REMOTE_ENABLE, 0)?;
         self.write(&remote::WORK_MODE, 0)
     }
 
     fn program_command(&mut self, timeout: u16, raw_power: u16) -> Result<(), Error> {
-        use registers::remote_control as remote;
-
         // Cancel the old remote state first. A partially programmed replacement
         // therefore fails passive instead of leaving the previous power active.
         self.return_to_passive()?;
@@ -227,9 +218,11 @@ impl<B: ModbusBus> FoxEss<B> {
         self.write(&remote::REMOTE_ENABLE, 1)?;
         // H1 G2 resets the timeout to 60 on enable, so this must come after it.
         self.write(&remote::TIMEOUT_SET, timeout)?;
-        let mut timeout_register = remote::TIMEOUT_SET;
-        timeout_register.kind = self.map.battery_soc.kind;
-        let actual_timeout = self.read(&timeout_register)?;
+        // G1 answers reads from its input registers, G2 from its holding ones.
+        let actual_timeout = self.read(&RegisterDef {
+            kind: self.map.battery_soc.kind,
+            ..remote::TIMEOUT_SET
+        })?;
         if actual_timeout != f64::from(timeout) {
             return Err(Error::Comm(format!(
                 "FoxESS timeout read-back is {actual_timeout}s, requested {timeout}s"
@@ -261,10 +254,8 @@ impl FoxEss<crate::modbus::SerialBus> {
         unit_id: u8,
         map: &'static RegisterMap,
     ) -> Result<Self, Error> {
-        Ok(Self::new(
-            crate::modbus::SerialBus::open(port, baud_rate, unit_id)?,
-            map,
-        ))
+        let bus = crate::modbus::SerialBus::open(port, baud_rate, unit_id)?;
+        Ok(Self::new(bus, map))
     }
 }
 
@@ -272,17 +263,15 @@ impl FoxEss<crate::modbus::SerialBus> {
 impl FoxEss<crate::modbus::TcpBus> {
     /// Open a FoxESS inverter through a Modbus TCP bridge, e.g. `"10.0.0.5:502"`.
     pub fn open_tcp(addr: &str, unit_id: u8, map: &'static RegisterMap) -> Result<Self, Error> {
-        Ok(Self::new(
-            crate::modbus::TcpBus::connect(addr, unit_id)?,
-            map,
-        ))
+        let bus = crate::modbus::TcpBus::connect(addr, unit_id)?;
+        Ok(Self::new(bus, map))
     }
 }
 
 impl<B: ModbusBus> Inverter for FoxEss<B> {
     fn capabilities(&self) -> Capabilities {
-        let mut caps =
-            Capabilities::writable(self.map.model, MODES, Expiry::InverterTimeout(MAX_TIMEOUT));
+        let expiry = Expiry::InverterTimeout(MAX_TIMEOUT);
+        let mut caps = Capabilities::writable(self.map.model, Mode::ALL, expiry);
         caps.reports_solar = !self.map.pv_powers.is_empty();
         caps
     }
@@ -323,13 +312,12 @@ impl<B: ModbusBus> Inverter for FoxEss<B> {
 
         // Validate every value before touching Modbus. Once programming starts,
         // any failure is followed by a best-effort return to passive.
-        let (timeout, raw_power, applied_power_kw) = Self::command_values(command)?;
-        if let Err(error) = self.program_command(timeout, raw_power) {
-            return Err(self.disable_after_error(error));
-        }
+        let (timeout, raw_power) = Self::command_values(command)?;
+        self.program_command(timeout, raw_power)
+            .map_err(|error| self.disable_after_error(error))?;
         Ok(Applied {
             expiry: Expiry::InverterTimeout(Duration::from_secs(timeout.into())),
-            power_kw: applied_power_kw,
+            power_kw: decode(&remote::ACTIVE_POWER, &[raw_power]).abs(),
         })
     }
 
@@ -348,81 +336,91 @@ mod tests {
     use std::collections::HashMap;
 
     /// A bus that replays reads and records function-6 writes.
+    #[derive(Default)]
     struct FakeBus {
-        input: HashMap<u16, Vec<u16>>,
-        holding: HashMap<u16, Vec<u16>>,
+        input: HashMap<u16, u16>,
+        holding: HashMap<u16, u16>,
         writes: Vec<(u16, u16)>,
-    }
-
-    impl FakeBus {
-        fn with_input(pairs: &[(u16, u16)]) -> Self {
-            Self {
-                input: pairs.iter().map(|&(a, v)| (a, vec![v])).collect(),
-                holding: HashMap::new(),
-                writes: Vec::new(),
-            }
-        }
-
-        fn with_holding(pairs: &[(u16, u16)]) -> Self {
-            Self {
-                input: HashMap::new(),
-                holding: pairs.iter().map(|&(a, v)| (a, vec![v])).collect(),
-                writes: Vec::new(),
-            }
-        }
+        first_read: Option<Instant>,
     }
 
     impl ModbusBus for FakeBus {
         fn read_input(&mut self, address: u16, _words: u8) -> Result<Vec<u16>, Error> {
-            self.input
-                .get(&address)
-                .cloned()
-                .ok_or_else(|| Error::Comm(format!("no fixture for input {address}")))
+            self.first_read.get_or_insert_with(Instant::now);
+            fixture(&self.input, address)
         }
         fn read_holding(&mut self, address: u16, _words: u8) -> Result<Vec<u16>, Error> {
-            self.holding
-                .get(&address)
-                .cloned()
-                .ok_or_else(|| Error::Comm(format!("no fixture for holding {address}")))
+            self.first_read.get_or_insert_with(Instant::now);
+            fixture(&self.holding, address)
         }
         fn write_holding(&mut self, address: u16, value: u16) -> Result<(), Error> {
             self.writes.push((address, value));
-            self.holding.insert(address, vec![value]);
-            self.input.insert(address, vec![value]);
-            if address == registers::remote_control::REMOTE_ENABLE.address && value == 1 {
-                self.holding.insert(44001, vec![60]);
-                self.input.insert(44001, vec![60]);
+            let mut set = |address, value| {
+                self.holding.insert(address, value);
+                self.input.insert(address, value);
+            };
+            set(address, value);
+            // Enabling remote control resets the timeout to 60 seconds.
+            if (address, value) == (remote::REMOTE_ENABLE.address, 1) {
+                set(remote::TIMEOUT_SET.address, 60);
             }
             Ok(())
         }
     }
 
+    fn fixture(registers: &HashMap<u16, u16>, address: u16) -> Result<Vec<u16>, Error> {
+        match registers.get(&address) {
+            Some(&value) => Ok(vec![value]),
+            None => Err(Error::Comm(format!("no fixture for register {address}"))),
+        }
+    }
+
     /// A G1 charging from the grid: raw battery negative, raw grid negative.
     fn g1_fixture() -> FakeBus {
-        FakeBus::with_input(&[
-            (registers::H1_G1.battery_soc.address, 64),
-            // Raw -1500: charging, in FoxESS's discharge-positive convention.
-            (registers::H1_G1.battery_power.address, (-1500i16) as u16),
-            // Raw -2000: importing, in FoxESS's export-positive convention.
-            (registers::H1_G1.grid_power.address, (-2000i16) as u16),
-            (registers::H1_G1.load_power.address, 500),
-            (registers::H1_G1.pv_powers[0].address, 0),
-            (registers::H1_G1.pv_powers[1].address, 0),
-        ])
+        let map = &registers::H1_G1;
+        FakeBus {
+            input: HashMap::from([
+                (map.battery_soc.address, 64),
+                // Raw -1500: charging, in FoxESS's discharge-positive convention.
+                (map.battery_power.address, (-1500i16) as u16),
+                // Raw -2000: importing, in FoxESS's export-positive convention.
+                (map.grid_power.address, (-2000i16) as u16),
+                (map.load_power.address, 500),
+                (map.pv_powers[0].address, 0),
+                (map.pv_powers[1].address, 0),
+            ]),
+            ..FakeBus::default()
+        }
     }
 
     /// A G2 discharging to cover load and exporting the rest, with some sun.
     fn g2_fixture() -> FakeBus {
-        FakeBus::with_holding(&[
-            (registers::H1_G2.battery_soc.address, 55),
-            // Raw +400: discharging.
-            (registers::H1_G2.battery_power.address, 400),
-            // Raw +250: exporting.
-            (registers::H1_G2.grid_power.address, 250),
-            (registers::H1_G2.load_power.address, 750),
-            (registers::H1_G2.pv_powers[0].address, 300),
-            (registers::H1_G2.pv_powers[1].address, 300),
-        ])
+        let map = &registers::H1_G2;
+        FakeBus {
+            holding: HashMap::from([
+                (map.battery_soc.address, 55),
+                // Raw +400: discharging.
+                (map.battery_power.address, 400),
+                // Raw +250: exporting.
+                (map.grid_power.address, 250),
+                (map.load_power.address, 750),
+                (map.pv_powers[0].address, 300),
+                (map.pv_powers[1].address, 300),
+            ]),
+            ..FakeBus::default()
+        }
+    }
+
+    /// The writes that program a command, in the order the hardware needs.
+    fn programming(timeout: u16, raw_power: i16) -> [(u16, u16); 6] {
+        [
+            (remote::REMOTE_ENABLE.address, 0),
+            (remote::WORK_MODE.address, 0),
+            (remote::ACTIVE_POWER.address, 0),
+            (remote::REMOTE_ENABLE.address, 1),
+            (remote::TIMEOUT_SET.address, timeout),
+            (remote::ACTIVE_POWER.address, raw_power as u16),
+        ]
     }
 
     #[test]
@@ -453,36 +451,14 @@ mod tests {
     fn a_slightly_negative_load_reading_clamps_to_zero() {
         let mut bus = g2_fixture();
         bus.holding
-            .insert(registers::H1_G2.load_power.address, vec![(-5i16) as u16]);
+            .insert(registers::H1_G2.load_power.address, (-5i16) as u16);
         let mut inv = FoxEss::new(bus, &registers::H1_G2);
         assert_eq!(inv.read_telemetry().unwrap().load_kw, 0.0);
     }
 
     #[test]
     fn telemetry_age_includes_time_spent_reading_registers() {
-        struct TimedBus {
-            inner: FakeBus,
-            first_read: Option<Instant>,
-        }
-        impl ModbusBus for TimedBus {
-            fn read_input(&mut self, address: u16, words: u8) -> Result<Vec<u16>, Error> {
-                self.inner.read_input(address, words)
-            }
-            fn read_holding(&mut self, address: u16, words: u8) -> Result<Vec<u16>, Error> {
-                self.first_read.get_or_insert_with(Instant::now);
-                self.inner.read_holding(address, words)
-            }
-            fn write_holding(&mut self, address: u16, value: u16) -> Result<(), Error> {
-                self.inner.write_holding(address, value)
-            }
-        }
-        let mut inv = FoxEss::new(
-            TimedBus {
-                inner: g2_fixture(),
-                first_read: None,
-            },
-            &registers::H1_G2,
-        );
+        let mut inv = FoxEss::new(g2_fixture(), &registers::H1_G2);
         let telemetry = inv.read_telemetry().unwrap();
         assert!(telemetry.read_at <= inv.bus.first_read.unwrap());
     }
@@ -490,7 +466,7 @@ mod tests {
     #[test]
     fn reports_native_timeout_write_capability() {
         for map in [&registers::H1_G1, &registers::H1_G2] {
-            let inv = FoxEss::new(FakeBus::with_input(&[]), map);
+            let inv = FoxEss::new(FakeBus::default(), map);
             let caps = inv.capabilities();
             assert!(caps.can_write);
             assert_eq!(caps.write_blocked_reason, None);
@@ -498,8 +474,8 @@ mod tests {
             assert!(caps.expiry.is_dead_controller_safe());
             assert!(caps.reports_solar);
             assert!(!caps.reports_mode, "mode read-back varies by connection");
-            for mode in MODES {
-                assert!(caps.supports(*mode), "{mode:?} must be advertised");
+            for &mode in Mode::ALL {
+                assert!(caps.supports(mode), "{mode:?} must be advertised");
             }
         }
     }
@@ -519,20 +495,7 @@ mod tests {
 
         assert_eq!(applied.expiry, Expiry::InverterTimeout(ttl));
         assert_eq!(applied.power_kw, 2.0);
-        assert_eq!(
-            inv.bus.writes,
-            [
-                (registers::remote_control::REMOTE_ENABLE.address, 0),
-                (registers::remote_control::WORK_MODE.address, 0),
-                (registers::remote_control::ACTIVE_POWER.address, 0),
-                (registers::remote_control::REMOTE_ENABLE.address, 1),
-                (registers::remote_control::TIMEOUT_SET.address, 60),
-                (
-                    registers::remote_control::ACTIVE_POWER.address,
-                    (-2000i16) as u16
-                ),
-            ]
-        );
+        assert_eq!(inv.bus.writes, programming(60, -2000));
     }
 
     #[test]
@@ -550,17 +513,7 @@ mod tests {
             applied.expiry,
             Expiry::InverterTimeout(Duration::from_secs(15))
         );
-        assert_eq!(
-            inv.bus.writes,
-            [
-                (registers::remote_control::REMOTE_ENABLE.address, 0),
-                (registers::remote_control::WORK_MODE.address, 0),
-                (registers::remote_control::ACTIVE_POWER.address, 0),
-                (registers::remote_control::REMOTE_ENABLE.address, 1),
-                (registers::remote_control::TIMEOUT_SET.address, 15),
-                (registers::remote_control::ACTIVE_POWER.address, 3000),
-            ]
-        );
+        assert_eq!(inv.bus.writes, programming(15, 3000));
     }
 
     #[test]
@@ -572,17 +525,7 @@ mod tests {
 
         assert_eq!(applied.expiry, Expiry::InverterTimeout(ttl));
         assert_eq!(applied.power_kw, 0.0);
-        assert_eq!(
-            inv.bus.writes,
-            [
-                (registers::remote_control::REMOTE_ENABLE.address, 0),
-                (registers::remote_control::WORK_MODE.address, 0),
-                (registers::remote_control::ACTIVE_POWER.address, 0),
-                (registers::remote_control::REMOTE_ENABLE.address, 1),
-                (registers::remote_control::TIMEOUT_SET.address, 90),
-                (registers::remote_control::ACTIVE_POWER.address, 0),
-            ]
-        );
+        assert_eq!(inv.bus.writes, programming(90, 0));
     }
 
     #[test]
@@ -596,8 +539,8 @@ mod tests {
         assert_eq!(
             inv.bus.writes,
             [
-                (registers::remote_control::REMOTE_ENABLE.address, 0),
-                (registers::remote_control::WORK_MODE.address, 0),
+                (remote::REMOTE_ENABLE.address, 0),
+                (remote::WORK_MODE.address, 0),
             ]
         );
     }
@@ -629,18 +572,16 @@ mod tests {
             applied.expiry,
             Expiry::InverterTimeout(Duration::from_secs(1))
         );
-        assert_eq!(
-            inv.bus.writes[4],
-            (registers::remote_control::TIMEOUT_SET.address, 1)
-        );
+        assert_eq!(inv.bus.writes[4], (remote::TIMEOUT_SET.address, 1));
     }
 
     #[test]
     fn a_missing_register_is_an_error_not_a_plausible_zero() {
-        let mut inv = FoxEss::new(
-            FakeBus::with_input(&[(registers::H1_G1.battery_soc.address, 50)]),
-            &registers::H1_G1,
-        );
+        let bus = FakeBus {
+            input: HashMap::from([(registers::H1_G1.battery_soc.address, 50)]),
+            ..FakeBus::default()
+        };
+        let mut inv = FoxEss::new(bus, &registers::H1_G1);
         assert!(inv.read_telemetry().is_err());
     }
 
@@ -697,8 +638,8 @@ mod tests {
 
     #[test]
     fn remote_control_registers_pin_the_h1_function_6_addresses() {
-        assert_eq!(registers::remote_control::TIMEOUT_SET.address, 44001);
-        assert_eq!(registers::remote_control::REMOTE_ENABLE.address, 44000);
-        assert_eq!(registers::remote_control::ACTIVE_POWER.address, 44002);
+        assert_eq!(remote::REMOTE_ENABLE.address, 44000);
+        assert_eq!(remote::TIMEOUT_SET.address, 44001);
+        assert_eq!(remote::ACTIVE_POWER.address, 44002);
     }
 }

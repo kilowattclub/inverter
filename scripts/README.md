@@ -27,10 +27,8 @@ The tool requests passive at the end of the test, so it does not independently
 verify native watchdog expiry. See the [driver notes](../README.md#foxess) for
 command sequencing and model limitations.
 
-Build and test without connecting to hardware:
+Test the tool without connecting to hardware:
 
 ```sh
-cargo build --release --example foxess_write
-cargo test --all-features
 cargo test --all-features --example foxess_write
 ```
